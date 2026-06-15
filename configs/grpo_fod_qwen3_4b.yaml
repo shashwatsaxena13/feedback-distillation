@@ -1,0 +1,135 @@
+# GRPO + Method 1 (multi-query FOD) training of Qwen3-4B-Instruct-2507.
+#
+# Adds an SFT cross-entropy loss on verifier feedback to the unchanged GRPO loss:
+#     L_total = L_RLVR + lambda * L_FOD
+# Verifier = the live policy itself (same vllm engine that produced the rollouts).
+# Queries = fixed prompts under prompts/feedback_queries/.
+#
+# Set feedback.enable=false for a regression run that reproduces plain GRPO
+# (lambda=0 is the same regression test). Point data.train_files / data.val_files
+# at your own dataset (parquet with a `prompt` column + ground truth for the reward).
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+# Our entry point (src.fod.main) is in our repo; verl's base config `ppo_trainer.yaml`
+# lives at verl/trainer/config/. Tell Hydra to also search there so the
+# `defaults: - ppo_trainer` line resolves.
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+data:
+  train_files: ${oc.env:DATA_DIR}/train.parquet
+  val_files: ${oc.env:DATA_DIR}/test.parquet
+  prompt_key: prompt
+  max_prompt_length: 1024
+  max_response_length: 4096
+  train_batch_size: 64
+  val_batch_size: 256
+  filter_overlong_prompts: true
+  truncation: error
+
+actor_rollout_ref:
+  # Mirror the top-level `feedback:` block here so the worker (which only
+  # receives the actor_rollout_ref slice of the config) can read it. Hydra
+  # interpolation keeps the two synced; edit the top-level block to change values.
+  feedback: ${feedback}
+  model:
+    path: Qwen/Qwen3-4B-Instruct-2507
+    use_remove_padding: true
+    enable_gradient_checkpointing: true
+    lora_rank: 32
+    lora_alpha: 32
+    target_modules: all-linear
+  actor:
+    optim:
+      lr: 1.0e-5
+      weight_decay: 0.0
+      lr_warmup_steps: 10
+    ppo_mini_batch_size: 16
+    use_dynamic_bsz: true
+    ppo_max_token_len_per_gpu: 16384
+    use_kl_loss: true
+    kl_loss_coef: 0.001
+    kl_loss_type: low_var_kl
+    entropy_coeff: 0.0
+    fsdp_config:
+      # With 8 GPUs the FSDP-sharded model is 4B/8 = 500M params per rank
+      # (~1GB bf16) — plenty of GPU headroom. Offload is no longer needed
+      # and saves CPU↔GPU swaps that dominated the FOD wall-clock.
+      param_offload: false
+      optimizer_offload: false
+  rollout:
+    name: vllm
+    tensor_model_parallel_size: 1
+    # With 8 GPUs + fused CE + no param_offload, the per-rank training
+    # footprint is much smaller, so vllm can have a larger reservation
+    # (better KV cache for verifier requests).
+    gpu_memory_utilization: 0.5
+    max_model_len: 6144
+    n: 8
+    temperature: 1.0
+    top_p: 1.0
+    max_num_seqs: 64
+    load_format: safetensors
+    layered_summon: true
+    log_prob_use_dynamic_bsz: true
+    log_prob_max_token_len_per_gpu: 16384
+  ref:
+    log_prob_use_dynamic_bsz: true
+    log_prob_max_token_len_per_gpu: 16384
+    fsdp_config:
+      param_offload: true
+
+algorithm:
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  kl_ctrl:
+    type: fixed
+    kl_coef: 0.001
+
+reward_model:
+  enable: false
+
+custom_reward_function:
+  path: ${oc.env:PROJECT_ROOT}/examples/rewards/mcq_boxed.py
+  name: compute_score
+
+# -------- Method 1 (multi-query FOD) ---------------------------------------
+# Verifier: the live policy (reuses the rollout vllm engine, so weights stay
+# synced to current theta each step). Set enable=false for a regression run
+# that must reproduce plain GRPO numbers byte-for-byte.
+feedback:
+  enable: true
+  lambda_fod: 0.1
+  queries_dir: ${oc.env:PROJECT_ROOT}/prompts/feedback_queries
+  queries:
+    - 04_summary.txt           # single summary-style query (N_q=1)
+  max_tokens: 256              # paragraph-length summary feedback
+  temperature: 0.6
+  top_p: 0.95
+  top_k: 20
+  # Budget: x(~700) + y_truncated(1024) + q(~50) + f(~256) + scaffolding(~50) ≈ 2080.
+  max_feedback_seq_length: 2560
+  y_max_tail_tokens: 1024
+  # Collect feedback on ALL 8 GRPO rollouts per prompt (was 1).
+  # Per step: 64 prompts × 8 rollouts × 1 query = 512 verifier requests.
+  rollouts_per_prompt: 8
+# ---------------------------------------------------------------------------
+
+trainer:
+  project_name: feedback-distillation
+  experiment_name: ${oc.env:EXP_NAME}
+  logger: ['console', 'wandb']
+  total_epochs: 50
+  total_training_steps: 200
+  save_freq: 500
+  test_freq: 50
+  val_before_train: true
+  n_gpus_per_node: 8
+  nnodes: 1
+  balance_batch: true
+  max_actor_ckpt_to_keep: 1
+  default_local_dir: ${oc.env:OUTPUT_DIR}

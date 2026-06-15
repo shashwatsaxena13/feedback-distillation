@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# ML artifacts — never commit
+outputs/
+checkpoints/
+logs/
+wandb/
+*.ckpt
+*.safetensors
+*.bin
+
+# Local data / parquet
+data/
+*.parquet
+*.jsonl
+
+# Vendored third-party (install verl separately)
+/verl/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
